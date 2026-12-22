@@ -1,7 +1,7 @@
 use super::stage::{self, corners, rect};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{App, BgraImage, Bounds, Corners, ImageFrame, Pixels, RenderImage, Window};
-use loom_media::{loom_media_close, loom_media_duration, loom_media_frame_at, loom_media_height, loom_media_open_path, loom_media_width};
+use loom_media::{FrameOpacity, loom_media_close, loom_media_duration, loom_media_frame_at_with_opacity, loom_media_height, loom_media_open_path, loom_media_width};
 use safer_ffi::prelude::*;
 use std::{
     cell::RefCell,
@@ -24,22 +24,28 @@ struct Pixmap {
 }
 
 enum PixmapData {
-    Rgba { bytes: Vec<u8>, has_alpha: bool },
+    Rgba { bytes: Vec<u8>, opacity: FrameOpacity },
     Opaque(Arc<RenderImage>),
 }
 
 impl Pixmap {
-    fn from_rgba(width: u32, height: u32, bytes: Vec<u8>) -> Self {
-        Self { width, height, data: PixmapData::Rgba { bytes, has_alpha: false } }
+    fn from_rgba(width: u32, height: u32, bytes: Vec<u8>, opacity: FrameOpacity) -> Self {
+        Self { width, height, data: PixmapData::Rgba { bytes, opacity } }
     }
 
     fn share_if_opaque(&mut self) -> Option<Arc<RenderImage>> {
-        let (bytes, has_alpha) = match &mut self.data {
-            PixmapData::Rgba { bytes, has_alpha } => (bytes, has_alpha),
+        let (bytes, opacity) = match &mut self.data {
+            PixmapData::Rgba { bytes, opacity } => (bytes, opacity),
             PixmapData::Opaque(image) => return Some(Arc::clone(image)),
         };
-        if *has_alpha || bytes.chunks_exact(4).any(|pixel| pixel[3] != 255) {
-            *has_alpha = true;
+        if *opacity == FrameOpacity::Unknown {
+            *opacity = if bytes.chunks_exact(4).any(|pixel| pixel[3] != 255) {
+                FrameOpacity::Translucent
+            } else {
+                FrameOpacity::Opaque
+            };
+        }
+        if *opacity == FrameOpacity::Translucent {
             return None;
         }
         let mut bgra = std::mem::take(bytes);
@@ -119,10 +125,8 @@ fn work(jobs: &Mutex<Receiver<Job>>) {
 fn frame(media: u64, seconds: f64) -> Option<Pixmap> {
     let (width, height) = (loom_media_width(media), loom_media_height(media));
     let mut data = vec![0; width as usize * height as usize * 4];
-    if !loom_media_frame_at(media, seconds, data.as_mut_slice().into()) {
-        return None;
-    }
-    Some(Pixmap::from_rgba(width, height, data))
+    let opacity = loom_media_frame_at_with_opacity(media, seconds, data.as_mut_slice().into())?;
+    Some(Pixmap::from_rgba(width, height, data, opacity))
 }
 
 fn submit(job: Job) {
@@ -578,7 +582,7 @@ pub mod tests {
                 old_generation,
                 0,
                 99,
-                Some(Pixmap::from_rgba(1, 1, vec![255; 4])),
+                Some(Pixmap::from_rgba(1, 1, vec![255; 4], FrameOpacity::Unknown)),
             ),
         ]);
         assert_eq!(loom_media_width(stale_handle), 0);
@@ -663,6 +667,27 @@ pub mod tests {
     }
 
     #[test]
+    fn decoded_frame_hints_preserve_opaque_sharing_and_translucent_source() {
+        for (hint, pixel, shares) in [
+            (FrameOpacity::Opaque, [96, 48, 16, 255], true),
+            (FrameOpacity::Translucent, [40, 20, 10, 128], false),
+            (FrameOpacity::Unknown, [96, 48, 16, 255], true),
+            (FrameOpacity::Unknown, [40, 20, 10, 128], false),
+        ] {
+            let mut pixmap = Pixmap::from_rgba(1, 1, pixel.to_vec(), hint);
+            let image = pixmap.share_if_opaque();
+            assert_eq!(image.is_some(), shares);
+            if let Some(image) = image {
+                assert_eq!(image.as_bytes(0).unwrap(), [16, 48, 96, 255]);
+                assert!(Arc::ptr_eq(&image, &pixmap.share_if_opaque().unwrap()));
+            } else {
+                assert!(matches!(pixmap.data, PixmapData::Rgba { opacity: FrameOpacity::Translucent, .. }));
+                assert!(pixmap.share_if_opaque().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn opaque_paint_reuses_decoded_pixels_and_caches_one_neutral_key() {
         let _guard = exclusive();
         reset();
@@ -670,7 +695,7 @@ pub mod tests {
         STORE.with_borrow_mut(|s| {
             s.items.push(Media {
                 handle,
-                pixels: Some(Pixmap::from_rgba(1, 1, vec![96, 48, 16, 255])),
+                pixels: Some(Pixmap::from_rgba(1, 1, vec![96, 48, 16, 255], FrameOpacity::Unknown)),
                 ..Media::default()
             });
         });
@@ -706,7 +731,7 @@ pub mod tests {
 
     #[test]
     fn translucent_preparations_preserve_premultiplied_rounding() {
-        let mut pixels = Pixmap::from_rgba(1, 1, vec![50, 25, 11, 101]);
+        let mut pixels = Pixmap::from_rgba(1, 1, vec![50, 25, 11, 101], FrameOpacity::Unknown);
         let neutral = prepare(&mut pixels, 0, 255).unwrap();
         let faded = prepare(&mut pixels, 0, 17).unwrap();
         assert_eq!(neutral.as_bytes(0).unwrap(), [27, 63, 126, 101]);
@@ -719,7 +744,7 @@ pub mod tests {
         reset();
         STORE.with_borrow_mut(|s| {
             s.items.push(Media {
-                pixels: Some(Pixmap::from_rgba(8, 8, vec![0; 8 * 8 * 4])),
+                pixels: Some(Pixmap::from_rgba(8, 8, vec![0; 8 * 8 * 4], FrameOpacity::Unknown)),
                 prepared: HashMap::from([
                     ((0, 255), dummy_image(8, 8)),
                     ((0, 128), dummy_image(8, 8)),
@@ -752,7 +777,7 @@ pub mod tests {
             let media = &mut s.items[0];
             media.size = (width, height);
             media.tick = 0;
-            media.pixels = Some(Pixmap::from_rgba(width, height, vec![255; pixmap]));
+            media.pixels = Some(Pixmap::from_rgba(width, height, vec![255; pixmap], FrameOpacity::Unknown));
         });
         let mut peak_copies = 0;
         let mut peak_bytes = 0;

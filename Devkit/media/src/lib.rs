@@ -59,8 +59,15 @@ impl Size {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameOpacity {
+    Opaque,
+    Translucent,
+    Unknown,
+}
+
 enum Source {
-    Pixels(Vec<u8>),
+    Pixels { data: Vec<u8>, opaque: Vec<bool> },
     Sticker(Arc<Composition>),
 }
 
@@ -147,11 +154,18 @@ impl Media {
         {
             return None;
         }
-        for pixel in pixels.chunks_exact_mut(4) {
-            let alpha = u16::from(pixel[3]);
-            if alpha < 255 {
-                for c in &mut pixel[..3] {
-                    *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
+        let mut opaque = Vec::with_capacity(starts.len());
+        for frame in pixels.chunks_exact_mut(size.bytes) {
+            let first_translucent = frame.chunks_exact(4).position(|pixel| pixel[3] < 255);
+            opaque.push(first_translucent.is_none());
+            if let Some(first) = first_translucent {
+                for pixel in frame[first * 4..].chunks_exact_mut(4) {
+                    let alpha = u16::from(pixel[3]);
+                    if alpha < 255 {
+                        for c in &mut pixel[..3] {
+                            *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
+                        }
+                    }
                 }
             }
         }
@@ -159,7 +173,7 @@ impl Media {
             size,
             starts,
             duration,
-            source: Source::Pixels(pixels),
+            source: Source::Pixels { data: pixels, opaque },
         })
     }
 
@@ -192,12 +206,12 @@ impl Media {
 
     fn duration_seconds(&self) -> f64 {
         match &self.source {
-            Source::Pixels(_) => self.duration as f64 / SECOND as f64,
+            Source::Pixels { .. } => self.duration as f64 / SECOND as f64,
             Source::Sticker(comp) => self.starts.len() as f64 / f64::from(comp.frame_rate),
         }
     }
 
-    fn render(&self, seconds: f64, out: &mut [u8]) -> Option<()> {
+    fn render(&self, seconds: f64, out: &mut [u8]) -> Option<FrameOpacity> {
         if !seconds.is_finite() {
             return None;
         }
@@ -208,9 +222,10 @@ impl Media {
             .partition_point(|&start| start <= time)
             .checked_sub(1)?;
         match &self.source {
-            Source::Pixels(pixels) => {
+            Source::Pixels { data, opaque } => {
                 let start = index * self.size.bytes;
-                out.copy_from_slice(&pixels[start..start + self.size.bytes]);
+                out.copy_from_slice(&data[start..start + self.size.bytes]);
+                Some(if opaque[index] { FrameOpacity::Opaque } else { FrameOpacity::Translucent })
             }
             Source::Sticker(comp) => {
                 let mut renderer = CPURenderer::from_shared(Arc::clone(comp));
@@ -227,9 +242,9 @@ impl Media {
                 for (dst, word) in out.chunks_exact_mut(4).zip(words) {
                     dst.copy_from_slice(&word.to_le_bytes());
                 }
+                Some(FrameOpacity::Unknown)
             }
         }
-        Some(())
     }
 }
 
@@ -321,9 +336,12 @@ pub fn loom_media_clock(id: u64, elapsed_seconds: f64, repeat: bool) -> f64 {
     (position % media.duration) as f64 / SECOND as f64
 }
 
-pub fn loom_media_frame_at(id: u64, seconds: f64, mut rgba: slice::Mut<'_, u8>) -> bool {
-    catch_unwind(AssertUnwindSafe(|| get(id)?.render(seconds, &mut rgba)))
-        .is_ok_and(|result| result.is_some())
+pub fn loom_media_frame_at(id: u64, seconds: f64, rgba: slice::Mut<'_, u8>) -> bool {
+    loom_media_frame_at_with_opacity(id, seconds, rgba).is_some()
+}
+
+pub fn loom_media_frame_at_with_opacity(id: u64, seconds: f64, mut rgba: slice::Mut<'_, u8>) -> Option<FrameOpacity> {
+    catch_unwind(AssertUnwindSafe(|| get(id)?.render(seconds, &mut rgba))).ok().flatten()
 }
 
 #[ffi_export(rename = "loom_media_open_path")]
@@ -343,3 +361,38 @@ fn frame_at(id: u64, seconds: f64, rgba: Option<slice::Mut<'_, u8>>) -> bool {
 
 #[cfg(test)]
 mod malformed;
+
+#[cfg(test)]
+mod opacity_tests {
+    use super::*;
+
+    #[test]
+    fn sticker_opacity_remains_unknown() {
+        let media = Media::open(include_bytes!("../fixtures/plane.tgs")).unwrap();
+        let mut pixels = vec![0; media.size.bytes];
+        assert_eq!(media.render(0., &mut pixels), Some(FrameOpacity::Unknown));
+    }
+
+    #[test]
+    fn raster_opacity_tracks_each_frame_without_changing_premultiplied_bytes() {
+        let media = Media::raster(
+            Size::new(2, 1).unwrap(),
+            vec![0, SECOND, 2 * SECOND],
+            3 * SECOND,
+            vec![
+                10, 20, 30, 255, 40, 50, 60, 255,
+                80, 120, 200, 128, 40, 50, 60, 255,
+                10, 20, 30, 255, 40, 50, 60, 255,
+            ],
+        ).unwrap();
+        let mut out = [0; 8];
+        assert_eq!(media.render(0., &mut out), Some(FrameOpacity::Opaque));
+        assert_eq!(out, [10, 20, 30, 255, 40, 50, 60, 255]);
+        assert_eq!(media.render(1., &mut out), Some(FrameOpacity::Translucent));
+        assert_eq!(out, [40, 60, 100, 128, 40, 50, 60, 255]);
+        assert_eq!(media.render(2., &mut out), Some(FrameOpacity::Opaque));
+        assert_eq!(out, [10, 20, 30, 255, 40, 50, 60, 255]);
+        assert_eq!(media.render(f64::NAN, &mut out), None);
+        assert_eq!(media.render(0., &mut out[..4]), None);
+    }
+}

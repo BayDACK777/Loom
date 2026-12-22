@@ -172,7 +172,11 @@ struct Palette {
         case let .alpha(base, k): return resolve(base)?.faded(k)
         case let .fixed(base, k): return resolve(base)?.opaque(k)
         case let .shade(base, k): return resolve(base)?.shaded(k)
-        case let .mix(a, b, t), let .mixColors(a, b, t):
+        case let .mix(a, b, t):
+            guard let x = resolve(a), let y = resolve(b) else { return nil }
+            let c = ColorRef.mixedComponents([x.r, x.g, x.b, x.a], [y.r, y.g, y.b, y.a], t)
+            return Ink(c[0], c[1], c[2], c[3])
+        case let .mixColors(a, b, t):
             guard let x = resolve(a), let y = resolve(b) else { return nil }
             return x.mixed(y, t)
         case let .mixHSB(a, b, t):

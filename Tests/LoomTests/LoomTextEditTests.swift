@@ -179,6 +179,23 @@ final class LoomTextEditTests: XCTestCase {
         XCTAssertEqual(several.text, "a\nb\nc\n\t")
     }
 
+    func testUnicodeLineBreaksFollowFieldMode() {
+        let input = "a\u{85}b\u{2028}c\u{2029}d"
+        for multiline in [false, true] {
+            let expected = multiline ? "a\nb\nc\nd" : "abcd"
+            var pasted = LoomTextEdit(multiline: multiline)
+            pasted.replace(with: input)
+            XCTAssertEqual(pasted.text, expected)
+            XCTAssertEqual(pasted.selection, expected.utf16.count..<expected.utf16.count)
+
+            var composing = LoomTextEdit(multiline: multiline)
+            composing.mark(with: input)
+            composing.unmark()
+            XCTAssertEqual(composing.text, expected)
+            XCTAssertNil(composing.marked)
+        }
+    }
+
     func testExternalChangeEndsComposition() {
         var edit = LoomTextEdit("a😀")
         edit.mark(with: "に")
